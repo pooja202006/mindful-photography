@@ -366,6 +366,11 @@ app.post("/api/account/phone-otp/request",requireJwt,requireCustomer,async(req,r
   const priorOrder=db.prepare("SELECT phone FROM orders WHERE customer_id=? ORDER BY created_at DESC LIMIT 1").get(req.user.id);
   const registeredPhone=normalizePhone(user?.phone||priorOrder?.phone);
   if(!registeredPhone||registeredPhone!==phone)return res.status(400).json({error:"That mobile number does not match your registered number"});
+  const recentRequest=db.prepare("SELECT created_at FROM phone_otp_requests WHERE customer_id=?").get(req.user.id);
+  const recentRequestAt=recentRequest?new Date(`${recentRequest.created_at.replace(" ","T")}Z`).getTime():0;
+  if(recentRequestAt&&Date.now()-recentRequestAt<30_000){
+    return res.status(429).json({error:"Wait 30 seconds before requesting another OTP"});
+  }
   const otp=String(crypto.randomInt(100000,1000000));
   const delivery=await sendPhoneOtp(phone,otp).catch(error=>({error}));
   if(delivery.error)return res.status(503).json({error:delivery.error.message});
@@ -449,7 +454,7 @@ app.delete("/api/admin/offers/:id",requireJwt,requireRole("ADMIN"),(req,res)=>{
   res.json({ok:true});
 });
 
-const uploadDir=path.join(__dirname,"public","assets","uploads");
+const uploadDir=path.join(__dirname,"private-uploads");
 const fs=require("fs"); fs.mkdirSync(uploadDir,{recursive:true});
 const storage=multer.diskStorage({destination:uploadDir,filename:(req,file,cb)=>cb(null,crypto.randomBytes(16).toString("hex")+path.extname(file.originalname).toLower||".jpg")});
 const upload=multer({storage,limits:{fileSize:10*1024*1024},fileFilter:(req,file,cb)=>{
@@ -464,6 +469,7 @@ app.post("/api/customizations",requireJwt,upload.fields([{name:"original",maxCou
 });
 app.get("/api/admin/customizations",requireJwt,requireRole("ADMIN"),(req,res)=>res.json(db.prepare("SELECT c.*,u.email,u.name,u.phone FROM customizations c LEFT JOIN users u ON u.id=c.customer_id ORDER BY c.created_at DESC").all()));
 
+app.use("/assets/uploads",(_req,res)=>res.sendStatus(404));
 app.use("/assets",express.static(path.join(__dirname,"public","assets"),{maxAge:"7d"}));
 app.use(express.static(__dirname,{maxAge:"1h"}));
 app.get(["/admin/login","/login","/offers","/admin"],(req,res)=>res.sendFile(path.join(__dirname,"index.html")));

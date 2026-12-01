@@ -313,12 +313,94 @@ function renderCheckout() {
   return `<section class="page-head"><div class="eyebrow">Secure checkout</div><h1>Delivery & Payment</h1></section><section class="section"><div class="checkout-layout"><form id="checkoutForm" class="checkout-form"><div class="field wide"><label>Full Name</label><input name="name" required></div><div class="field"><label>Email</label><input name="email" type="email" required></div><div class="field"><label>Phone Number</label><input name="phone" type="tel" required></div><div class="field wide"><label>Delivery Address</label><textarea name="address" required></textarea></div><div class="field"><label>City</label><input name="city" required></div><div class="field"><label>State</label><input name="state" required></div><div class="field"><label>PIN Code</label><input name="pin" pattern="[0-9]{6}" title="Enter a 6-digit PIN code" required></div><div class="field"><label>Special Instructions</label><input name="instructions"></div><div class="field wide"><label>Payment Method</label><div class="payment-options"><label><input type="radio" name="payment" value="UPI" checked> UPI</label><label><input type="radio" name="payment" value="Card"> Card</label><label><input type="radio" name="payment" value="COD"> Cash on Delivery</label></div></div><button class="btn wide" style="grid-column:1/-1" ${cart.length?"":"disabled"}>Place Order</button></form><aside class="order-summary"><h3>Order Summary</h3><div class="summary-row"><span>Items</span><span>${cart.reduce((s,x)=>s+(x.qty||1),0)}</span></div><div class="summary-total"><span>Total</span><span>${rupee(subtotal)}</span></div><p style="font-size:11px;line-height:1.7">Delivery: within 24–72 hours, subject to order confirmation and operational availability.</p></aside></div></section>`;
 }
 
+const demoOrder={
+  id:"MM202612001",
+  tracking_id:"MMTRK202612001",
+  customer_name:"Demo Customer",
+  product_name:"A4 Premium Album",
+  product_id:"a4-100",
+  product_meta:"100 Photos",
+  quantity:1,
+  amount:2399,
+  created_at:"2026-12-01T00:00:00.000Z",
+  payment_status:"Paid",
+  status:"Shipped",
+  estimated_delivery:"2026-12-05",
+  is_demo:true
+};
+const orderStages=["Order Placed","Order Confirmed","Photos Received","Designing & Editing","Manufacturing","Quality Check","Shipped","Out for Delivery","Delivered"];
+
+function escapeHTML(value) {
+  return String(value??"").replace(/[&<>"']/g,char=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]));
+}
+function orderItems(order) {
+  if(Array.isArray(order.items))return order.items;
+  try { return JSON.parse(order.items||"[]"); }
+  catch { return []; }
+}
+function displayDate(value) {
+  if(!value)return "Not available";
+  const date=new Date(value);
+  return Number.isNaN(date.getTime())?escapeHTML(value):date.toLocaleDateString("en-GB",{day:"2-digit",month:"2-digit",year:"numeric"});
+}
+function getOrderSummary(order) {
+  if(order.is_demo)return [{id:demoOrder.product_id,name:demoOrder.product_name,meta:demoOrder.product_meta,qty:demoOrder.quantity,price:demoOrder.amount,customization:null}];
+  return orderItems(order);
+}
+function renderOrderCard(order,index) {
+  const items=getOrderSummary(order);
+  const first=items[0]||{};
+  const product=products.find(item=>item.id===first.id);
+  const productImage=order.is_demo?"/assets/products/album-a4.jpg":(product?.image||img.album);
+  const productName=first.name||"Memory product";
+  const specifications=first.meta||first.customization?.meta||"Personalized photo product";
+  const quantity=first.qty||1;
+  const paymentStatus=order.payment_status||"Pending";
+  const orderStatus=order.status||"Order Placed";
+  const detailsId=`order-details-${index}`;
+  const itemDetails=items.map(item=>{
+    const customization=item.customization;
+    const photoNames=Array.isArray(customization?.photoNames)?customization.photoNames:[];
+    return `<div class="order-detail-product"><strong>${escapeHTML(item.name||"Memory product")}</strong><span>${escapeHTML(item.meta||"")} · Qty ${Number(item.qty)||1} · ${rupee(Number(item.price)||0)}</span>
+      ${customization?`<p>Style: ${escapeHTML(customization.style||"Not selected")}</p>${customization.message?`<p>Personal message: ${escapeHTML(customization.message)}</p>`:""}${customization.instructions?`<p>Instructions: ${escapeHTML(customization.instructions)}</p>`:""}<p>Uploaded photographs: ${Number(customization.photos)||photoNames.length}${photoNames.length?` — ${photoNames.map(escapeHTML).join(", ")}`:""}</p>`:""}
+    </div>`;
+  }).join("");
+  return `<article class="order-history-card ${order.is_demo?"is-demo-order":""}">
+    <div class="order-card-top"><div><span class="order-id">${escapeHTML(order.id)}</span>${order.is_demo?'<span class="demo-order-badge">DEMO SAMPLE · NOT A PURCHASE</span>':""}</div><span class="order-status-badge">${escapeHTML(orderStatus)}</span></div>
+    <div class="order-card-main"><img src="${productImage}" alt="${escapeHTML(productName)}"><div class="order-card-product"><h3>${escapeHTML(productName)}</h3><p>${escapeHTML(specifications)}</p><span>Quantity: ${quantity}</span></div><strong class="order-amount">${rupee(Number(order.amount)||0)}</strong></div>
+    <div class="order-card-meta"><span><small>ORDER DATE</small>${displayDate(order.created_at)}</span><span><small>PAYMENT</small>${escapeHTML(paymentStatus)}</span><span><small>TRACKING ID</small>${escapeHTML(order.tracking_id||"Pending")}</span><span><small>EST. DELIVERY</small>${displayDate(order.estimated_delivery)}</span></div>
+    <div class="order-card-actions"><button class="btn btn-outline order-details-toggle" data-order-details="${detailsId}" aria-expanded="false">View Details</button>${order.tracking_id?`<a class="text-link" href="#tracking">Track Order</a>`:""}</div>
+    <div class="order-details-panel" id="${detailsId}" hidden>${itemDetails||"<p>Order details unavailable.</p>"}</div>
+  </article>`;
+}
+function timelineIndex(status) {
+  const value=String(status||"").toLowerCase();
+  if(value==="delivered")return 8;
+  if(value==="out for delivery")return 7;
+  if(value==="shipped"||value==="dispatched")return 6;
+  if(value==="printing & production"||value==="manufacturing")return 4;
+  if(value==="awaiting customer approval"||value==="customization in progress"||value==="designing & editing")return 3;
+  if(value==="order confirmed")return 1;
+  return 0;
+}
+function renderOrderTimeline(order) {
+  const current=order.is_demo?6:timelineIndex(order.status);
+  const items=getOrderSummary(order);
+  return `<div class="tracking-order-summary ${order.is_demo?"is-demo-order":""}">
+    ${order.is_demo?'<span class="demo-order-badge">DEMO SAMPLE · NOT A REAL ORDER</span>':""}
+    <h2>${order.is_demo?"Sample order":"Order"} ${escapeHTML(order.id)}</h2>
+    <p>${escapeHTML(items.map(item=>`${item.name||"Memory product"}${item.meta?` — ${item.meta}`:""} × ${item.qty||1}`).join(", "))}</p>
+    <p>Tracking ID: <strong>${escapeHTML(order.tracking_id||demoOrder.tracking_id)}</strong> · Estimated delivery: <strong>${displayDate(order.estimated_delivery)}</strong></p>
+    <div class="order-timeline">${orderStages.map((stage,index)=>`<div class="order-timeline-stage ${index<current?"is-complete":index===current?"is-current":"is-pending"}"><span class="stage-marker">${index<current?"✓":index===current?"●":index+1}</span><strong>${stage}</strong><small>${index<current?"Completed":index===current?"Current status":"Pending"}</small></div>`).join("")}</div>
+  </div>`;
+}
+
 function renderTracking() {
-  return `<section class="page-head"><div class="eyebrow">Order management</div><h1>Track Your Memory</h1></section><section class="tracking-box"><form class="tracking-form" id="trackingForm"><input name="order" required placeholder="Order ID"><input name="phone" required placeholder="Verified phone number"><button class="btn">Track</button></form><div id="trackingResult"></div></section>`;
+  return `<section class="page-head"><div class="eyebrow">Order management</div><h1>Track Your Memory</h1><p>Enter your tracking ID to see the latest order progress.</p></section><section class="tracking-box"><form class="tracking-form" id="trackingForm"><input name="trackingId" required placeholder="Tracking ID (e.g. MMTRK202612001)" aria-label="Tracking ID"><button class="btn">Track Order</button></form><p class="demo-hint">Demo tracking ID: <strong>MMTRK202612001</strong> <span>— sample order only</span></p><div id="trackingResult"></div></section>`;
 }
 
 function renderAccount() {
-  return `<section class="page-head"><div class="eyebrow">Customer account</div><h1>My Memories</h1></section><section class="section"><div class="account-grid"><aside class="account-menu"><button data-account-tab="Profile">Profile</button><button data-account-tab="Addresses">Saved Addresses</button><button data-account-tab="Orders">Order History</button><button data-account-tab="Wishlist">Wishlist</button><button data-account-tab="Customizations">Saved Customizations</button></aside><div class="account-content" id="accountContent"><h2 style="font-family:'Cormorant Garamond';font-size:36px;color:var(--green)">Welcome to MINDFUL MEMORIES</h2><p>Your account workspace keeps addresses, orders and saved memories together.</p><div class="btn" id="accountLogin">Login / Register</div></div></div></section>`;
+  return `<section class="page-head"><div class="eyebrow">Customer account</div><h1>My Memories</h1></section><section class="section"><div class="account-grid"><aside class="account-menu"><button data-account-tab="Profile">Profile</button><button data-account-tab="Addresses">Saved Addresses</button><button data-account-tab="Orders">My Orders</button><button data-account-tab="Wishlist">Wishlist</button><button data-account-tab="Customizations">Saved Customizations</button></aside><div class="account-content" id="accountContent"><h2 style="font-family:'Cormorant Garamond';font-size:36px;color:var(--green)">Welcome to MINDFUL MEMORIES</h2><p>Your account workspace keeps addresses, orders and saved memories together.</p><a class="btn" href="/login">Login / Register</a></div></div></section>`;
 }
 
 function renderAdmin() {

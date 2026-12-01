@@ -87,6 +87,16 @@ db.exec(`
     expires_at TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0
   );
+  CREATE TABLE IF NOT EXISTS phone_otp_requests (
+    customer_id INTEGER PRIMARY KEY,
+    phone TEXT NOT NULL,
+    otp_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    verified_until TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(customer_id) REFERENCES users(id)
+  );
   CREATE TABLE IF NOT EXISTS customizations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     customer_id INTEGER,
@@ -98,6 +108,24 @@ db.exec(`
     FOREIGN KEY(customer_id) REFERENCES users(id)
   );
 `);
+
+const orderColumns=db.prepare("PRAGMA table_info(orders)").all();
+for(const [column,definition] of [
+  ["tracking_id","TEXT"],
+  ["estimated_delivery","TEXT"]
+]){
+  if(!orderColumns.some(item=>item.name===column)){
+    db.exec(`ALTER TABLE orders ADD COLUMN ${column} ${definition}`);
+  }
+}
+const oldOrders=db.prepare("SELECT id,created_at FROM orders WHERE tracking_id IS NULL OR tracking_id=''").all();
+const updateTracking=db.prepare("UPDATE orders SET tracking_id=?,estimated_delivery=? WHERE id=?");
+for(const order of oldOrders){
+  const numbers=order.id.replace(/\D/g,"").padStart(9,"0").slice(-9);
+  const date=new Date(order.created_at);
+  date.setDate(date.getDate()+3);
+  updateTracking.run(`MMTRK${numbers}`,date.toISOString().slice(0,10),order.id);
+}
 
 const offerColumns=db.prepare("PRAGMA table_info(offers)").all();
 for(const [column,definition] of [
@@ -184,6 +212,41 @@ function setSession(res,user) {
   const token = jwt.sign({id:user.id,email:user.email,role:user.role},jwtSecret,{expiresIn:"7d"});
   res.cookie("session",token,{httpOnly:true,sameSite:"lax",secure:process.env.NODE_ENV==="production",maxAge:7*864e5});
 }
+function normalizePhone(value) {
+  const input=String(value||"").trim();
+  if(!/^[+()\d\s.-]+$/.test(input))return null;
+  const digits=input.replace(/\D/g,"");
+  if(digits.length===10)return `+91${digits}`;
+  if(digits.length===12&&digits.startsWith("91"))return `+${digits}`;
+  if(digits.length>=11&&digits.length<=15)return `+${digits}`;
+  return null;
+}
+function requireCustomer(req,res,next) {
+  if(req.user.role!=="CUSTOMER")return res.status(403).json({error:"Customer account required"});
+  next();
+}
+function requireVerifiedPhone(req,res,next) {
+  const verification=db.prepare("SELECT verified_until FROM phone_otp_requests WHERE customer_id=?").get(req.user.id);
+  if(!verification?.verified_until||new Date(verification.verified_until)<=new Date()){
+    return res.status(403).json({error:"Verify your registered mobile number to view order details"});
+  }
+  next();
+}
+async function sendPhoneOtp(phone,otp) {
+  const {SMS_ACCOUNT_SID,SMS_AUTH_TOKEN,SMS_FROM}=process.env;
+  if(!SMS_ACCOUNT_SID||!SMS_AUTH_TOKEN||!SMS_FROM){
+    if(process.env.NODE_ENV!=="production")return {demoMode:true};
+    throw new Error("SMS verification is not configured");
+  }
+  const body=new URLSearchParams({To:phone,From:SMS_FROM,Body:`Your MINDFUL MEMORIES verification code is ${otp}. It expires in 10 minutes.`});
+  const response=await fetch(`https://api.twilio.com/2010-04-01/Accounts/${SMS_ACCOUNT_SID}/Messages.json`,{
+    method:"POST",
+    headers:{Authorization:`Basic ${Buffer.from(`${SMS_ACCOUNT_SID}:${SMS_AUTH_TOKEN}`).toString("base64")}`,"Content-Type":"application/x-www-form-urlencoded"},
+    body
+  });
+  if(!response.ok)throw new Error("SMS provider could not send the verification code");
+  return {demoMode:false};
+}
 
 app.post("/api/auth/admin/login", async (req,res) => {
   if (!jwtSecret || !process.env.ADMIN_EMAIL || !process.env.ADMIN_PASSWORD) return res.status(503).json({error:"Admin credentials are not configured on the server"});
@@ -262,6 +325,7 @@ app.get("/api/offers",(req,res)=>{
 });
 
 app.post("/api/orders",requireJwt,(req,res)=>{
+  if(req.user.role!=="CUSTOMER")return res.status(403).json({error:"Customer account required to place an order"});
   const items=Array.isArray(req.body.items)?req.body.items:[];
   if (!items.length) return res.status(400).json({error:"Cart is empty"});
   let amount=0;
@@ -272,19 +336,69 @@ app.post("/api/orders",requireJwt,(req,res)=>{
     if(!product) return res.status(400).json({error:"A product is unavailable"});
     const price=Number(product.catalogue_price||product.offer_price||product.original_price);
     amount+=price*qty;
-    validated.push({id:product.id,name:product.name,qty,price,customization:item.customization||null});
+    const customization=item.customization&&typeof item.customization==="object"?{
+      style:String(item.customization.style||"").slice(0,80),
+      message:String(item.customization.message||"").slice(0,180),
+      instructions:String(item.customization.instructions||"").slice(0,1000),
+      photos:Math.max(0,Math.min(200,Number(item.customization.photos)||0)),
+      photoNames:Array.isArray(item.customization.photoNames)?item.customization.photoNames.slice(0,200).map(name=>String(name).replace(/[\\/]/g,"").slice(0,120)):[]
+    }:null;
+    validated.push({id:product.id,name:product.name,meta:product.meta,qty,price,customization});
   }
   if(!req.body.address||!req.body.name||!req.body.phone||!req.body.email) return res.status(400).json({error:"Delivery details are required"});
+  const phone=normalizePhone(req.body.phone);
+  if(!phone)return res.status(400).json({error:"Enter a valid phone number"});
   const id="MM-"+Date.now().toString().slice(-8);
-  db.prepare("INSERT INTO orders(id,customer_id,customer_name,email,phone,address,city,state,pin,payment_method,amount,items) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
-    .run(id,req.user.role==="CUSTOMER"?req.user.id:null,String(req.body.name).trim(),String(req.body.email).trim(),String(req.body.phone).trim(),String(req.body.address).trim(),req.body.city||"",req.body.state||"",req.body.pin||"",req.body.payment||"COD",amount,JSON.stringify(validated));
-  res.status(201).json({id,amount,status:"Order Placed"});
+  const trackingId=`MMTRK${crypto.randomInt(100000000,1000000000)}`;
+  const expectedDelivery=new Date();
+  expectedDelivery.setDate(expectedDelivery.getDate()+3);
+  const estimatedDelivery=expectedDelivery.toISOString().slice(0,10);
+  db.prepare("INSERT INTO orders(id,customer_id,customer_name,email,phone,address,city,state,pin,payment_method,amount,items,tracking_id,estimated_delivery) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run(id,req.user.id,String(req.body.name).trim(),String(req.body.email).trim(),phone,String(req.body.address).trim(),req.body.city||"",req.body.state||"",req.body.pin||"",req.body.payment||"COD",amount,JSON.stringify(validated),trackingId,estimatedDelivery);
+  db.prepare("UPDATE users SET phone=? WHERE id=? AND (phone IS NULL OR phone='')").run(phone,req.user.id);
+  res.status(201).json({id,trackingId,amount,status:"Order Placed",estimatedDelivery});
 });
 
-app.get("/api/orders/my",requireJwt,(req,res)=>{
-  if(req.user.role!== "CUSTOMER") return res.status(403).json({error:"Forbidden"});
-  const rows=db.prepare("SELECT id,customer_name,email,phone,address,city,state,pin,payment_status,amount,status,items,created_at FROM orders WHERE customer_id=? ORDER BY created_at DESC").all(req.user.id);
+app.post("/api/account/phone-otp/request",requireJwt,requireCustomer,async(req,res)=>{
+  const phone=normalizePhone(req.body.phone);
+  if(!phone)return res.status(400).json({error:"Enter a valid mobile number"});
+  const user=db.prepare("SELECT phone FROM users WHERE id=?").get(req.user.id);
+  const priorOrder=db.prepare("SELECT phone FROM orders WHERE customer_id=? ORDER BY created_at DESC LIMIT 1").get(req.user.id);
+  const registeredPhone=normalizePhone(user?.phone||priorOrder?.phone);
+  if(!registeredPhone||registeredPhone!==phone)return res.status(400).json({error:"That mobile number does not match your registered number"});
+  const otp=String(crypto.randomInt(100000,1000000));
+  const delivery=await sendPhoneOtp(phone,otp).catch(error=>({error}));
+  if(delivery.error)return res.status(503).json({error:delivery.error.message});
+  const expiresAt=new Date(Date.now()+10*60*1000).toISOString();
+  db.prepare(`INSERT INTO phone_otp_requests(customer_id,phone,otp_hash,expires_at,verified_until,attempts,created_at)
+    VALUES(?,?,?,?,NULL,0,CURRENT_TIMESTAMP)
+    ON CONFLICT(customer_id) DO UPDATE SET phone=excluded.phone,otp_hash=excluded.otp_hash,expires_at=excluded.expires_at,verified_until=NULL,attempts=0,created_at=CURRENT_TIMESTAMP`)
+    .run(req.user.id,phone,await bcrypt.hash(otp,10),expiresAt);
+  res.json({sent:!delivery.demoMode,demoMode:delivery.demoMode,...(delivery.demoMode?{testOtp:otp}: {})});
+});
+app.post("/api/account/phone-otp/verify",requireJwt,requireCustomer,async(req,res)=>{
+  const otp=String(req.body.otp||"").trim();
+  if(!/^\d{6}$/.test(otp))return res.status(400).json({error:"Enter the 6-digit code"});
+  const request=db.prepare("SELECT * FROM phone_otp_requests WHERE customer_id=?").get(req.user.id);
+  if(!request||request.verified_until||new Date(request.expires_at)<=new Date())return res.status(400).json({error:"Verification code expired or not found"});
+  if(request.attempts>=5)return res.status(429).json({error:"Too many verification attempts"});
+  db.prepare("UPDATE phone_otp_requests SET attempts=attempts+1 WHERE customer_id=?").run(req.user.id);
+  if(!await bcrypt.compare(otp,request.otp_hash))return res.status(400).json({error:"Incorrect verification code"});
+  const verifiedUntil=new Date(Date.now()+15*60*1000).toISOString();
+  db.prepare("UPDATE phone_otp_requests SET verified_until=?,otp_hash='' WHERE customer_id=?").run(verifiedUntil,req.user.id);
+  res.json({verified:true,expiresAt:verifiedUntil});
+});
+
+app.get("/api/orders/my",requireJwt,requireCustomer,requireVerifiedPhone,(req,res)=>{
+  const rows=db.prepare("SELECT id,customer_name,payment_method,payment_status,amount,status,items,created_at,tracking_id,estimated_delivery FROM orders WHERE customer_id=? ORDER BY created_at DESC").all(req.user.id);
   res.json(rows);
+});
+app.get("/api/orders/track/:trackingId",requireJwt,requireCustomer,requireVerifiedPhone,(req,res)=>{
+  const trackingId=String(req.params.trackingId||"").trim().toUpperCase();
+  if(!/^MMTRK[A-Z0-9]{6,24}$/.test(trackingId))return res.status(400).json({error:"Enter a valid tracking ID"});
+  const order=db.prepare("SELECT id,customer_name,payment_method,payment_status,amount,status,items,created_at,tracking_id,estimated_delivery FROM orders WHERE customer_id=? AND tracking_id=?").get(req.user.id,trackingId);
+  if(!order)return res.status(404).json({error:"No order found for this tracking ID"});
+  res.json(order);
 });
 app.get("/api/admin/orders",requireJwt,requireRole("ADMIN"),(req,res)=>res.json(db.prepare("SELECT * FROM orders ORDER BY created_at DESC").all()));
 app.patch("/api/admin/orders/:id/status",requireJwt,requireRole("ADMIN"),(req,res)=>{

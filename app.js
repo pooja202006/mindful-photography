@@ -399,6 +399,15 @@ function renderTracking() {
   return `<section class="page-head"><div class="eyebrow">Order management</div><h1>Track Your Memory</h1><p>Enter your tracking ID to see the latest order progress.</p></section><section class="tracking-box"><form class="tracking-form" id="trackingForm"><input name="trackingId" required placeholder="Tracking ID (e.g. MMTRK202612001)" aria-label="Tracking ID"><button class="btn">Track Order</button></form><p class="demo-hint">Demo tracking ID: <strong>MMTRK202612001</strong> <span>— sample order only</span></p><div id="trackingResult"></div></section>`;
 }
 
+function phoneVerificationForm() {
+  return `<form class="phone-otp-form" data-phone-otp-form>
+    <div class="field"><label>Registered mobile number</label><input name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="Enter your registered number" required></div>
+    <button class="btn btn-outline phone-send-otp" type="button" data-phone-send>Send OTP</button>
+    <div class="phone-otp-entry" data-phone-otp-entry hidden><div class="field"><label>Verification OTP</label><input name="otp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6-digit code"></div><button class="btn" type="submit">Verify OTP</button></div>
+    <p class="phone-otp-status" data-phone-status role="status"></p>
+  </form>`;
+}
+
 function renderAccount() {
   return `<section class="page-head"><div class="eyebrow">Customer account</div><h1>My Memories</h1></section><section class="section"><div class="account-grid"><aside class="account-menu"><button data-account-tab="Profile">Profile</button><button data-account-tab="Addresses">Saved Addresses</button><button data-account-tab="Orders">My Orders</button><button data-account-tab="Wishlist">Wishlist</button><button data-account-tab="Customizations">Saved Customizations</button></aside><div class="account-content" id="accountContent"><h2 style="font-family:'Cormorant Garamond';font-size:36px;color:var(--green)">Welcome to MINDFUL MEMORIES</h2><p>Your account workspace keeps addresses, orders and saved memories together.</p><a class="btn" href="/login">Login / Register</a></div></div></section>`;
 }
@@ -509,6 +518,74 @@ async function loadOffersSection() {
 }
 
 let questionTimer;
+async function bindPhoneVerification(container,onVerified) {
+  const form=container.querySelector("[data-phone-otp-form]");
+  if(!form)return;
+  const status=form.querySelector("[data-phone-status]");
+  const otpEntry=form.querySelector("[data-phone-otp-entry]");
+  let sent=false;
+  form.querySelector("[data-phone-send]").addEventListener("click",async()=>{
+    status.textContent="";
+    const phone=new FormData(form).get("phone");
+    try {
+      const response=await fetch("/api/account/phone-otp/request",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})});
+      const data=await response.json();
+      if(!response.ok)throw new Error(data.error||"Unable to send OTP");
+      sent=true;
+      otpEntry.hidden=false;
+      status.innerHTML=data.demoMode
+        ?`<span class="demo-otp-label">Development test OTP (not sent by SMS): <strong>${escapeHTML(data.testOtp)}</strong></span>`
+        :"OTP sent to your registered mobile number.";
+    } catch(error) {
+      status.textContent=error.message;
+    }
+  });
+  form.addEventListener("submit",async event=>{
+    event.preventDefault();
+    if(!sent){status.textContent="Request an OTP first.";return;}
+    const otp=form.querySelector('[name="otp"]').value.trim();
+    try {
+      const response=await fetch("/api/account/phone-otp/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({otp})});
+      const data=await response.json();
+      if(!response.ok)throw new Error(data.error||"Unable to verify OTP");
+      status.textContent="Mobile number verified.";
+      await onVerified();
+    } catch(error) {
+      status.textContent=error.message;
+    }
+  });
+}
+
+function bindOrderDetails(container) {
+  container.querySelectorAll("[data-order-details]").forEach(button=>button.addEventListener("click",()=>{
+    const details=document.getElementById(button.dataset.orderDetails);
+    if(!details)return;
+    const expanded=button.getAttribute("aria-expanded")==="true";
+    button.setAttribute("aria-expanded",String(!expanded));
+    button.textContent=expanded?"View Details":"Hide Details";
+    details.hidden=expanded;
+  }));
+}
+
+async function loadMyOrdersTab(content) {
+  content.innerHTML=`<h2 class="account-section-title">My Orders</h2><p class="account-section-intro">Your purchases and delivery updates in one place.</p><div class="order-history-list">${renderOrderCard(demoOrder,"sample")}</div><div class="phone-verify-prompt" id="myOrdersVerification"><p>Sign in and verify your registered mobile number to view your private order history.</p><a class="btn" href="/login">Customer Login</a></div>`;
+  bindOrderDetails(content);
+  const me=await fetch("/api/auth/me").then(response=>response.ok?response.json():null).catch(()=>null);
+  if(!me||me.role!=="CUSTOMER")return;
+  const verification=document.getElementById("myOrdersVerification");
+  if(!verification)return;
+  verification.innerHTML=`<h3>Verify your mobile number</h3><p>We’ll send an OTP to your registered number before displaying your orders.</p>${phoneVerificationForm()}`;
+  bindPhoneVerification(verification,async()=>{
+    const response=await fetch("/api/orders/my");
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||"Unable to load your orders");
+    const existing=content.querySelector(".order-history-list");
+    if(existing)existing.innerHTML=[renderOrderCard(demoOrder,"sample"),...result.map((order,index)=>renderOrderCard(order,index))].join("");
+    verification.innerHTML=`<p class="verified-message">✓ Mobile verified. Your private order history is unlocked for 15 minutes.</p>`;
+    bindOrderDetails(content);
+  });
+}
+
 function startQuestions() {
   clearInterval(questionTimer);
   const questions=["What's your favourite memory?","Which moment deserves to be remembered forever?","What if your imagination became a photograph?","Ready to turn your memories into something beautiful?","Who deserves a special memory today?"];
@@ -575,7 +652,8 @@ function bindRouteEvents() {
   const saveCustomization=document.getElementById("saveCustomization");
   if(saveCustomization)saveCustomization.addEventListener("click",()=>{
     const productId=decodeURIComponent(location.hash.replace("#customize-product-",""));
-    const customization={productId,style:document.getElementById("productStyle")?.value,message:document.getElementById("personalMessage")?.value,instructions:document.getElementById("productInstructions")?.value,referenceUploaded:!!document.getElementById("productReference")?.files.length,photos:Number(document.getElementById("productPhotos")?.files.length||0),qty:customQty};
+    const uploadedNames=Array.from(document.getElementById("productPhotos")?.files||[]).map(file=>file.name);
+    const customization={productId,style:document.getElementById("productStyle")?.value,message:document.getElementById("personalMessage")?.value,instructions:document.getElementById("productInstructions")?.value,referenceUploaded:!!document.getElementById("productReference")?.files.length,photos:uploadedNames.length,photoNames:uploadedNames,qty:customQty};
     const saved=JSON.parse(localStorage.getItem("mm-customizations")||"[]");
     saved.push(customization);
     localStorage.setItem("mm-customizations",JSON.stringify(saved));
@@ -585,24 +663,39 @@ function bindRouteEvents() {
   if(addCustomizedCart)addCustomizedCart.addEventListener("click",()=>{
     const productId=decodeURIComponent(location.hash.replace("#customize-product-",""));
     const product=products.find(p=>p.id===productId)||products[0];
-    addToCart({...product,id:`custom-${product.id}-${Date.now()}`,name:`Customized ${product.name}`,qty:customQty,customization:{style:document.getElementById("productStyle")?.value,message:document.getElementById("personalMessage")?.value,instructions:document.getElementById("productInstructions")?.value,referenceUploaded:!!document.getElementById("productReference")?.files.length,photos:Number(document.getElementById("productPhotos")?.files.length||0)}});
+    const uploadedNames=Array.from(document.getElementById("productPhotos")?.files||[]).map(file=>file.name);
+    addToCart({...product,id:`custom-${product.id}-${Date.now()}`,name:`Customized ${product.name}`,qty:customQty,customization:{style:document.getElementById("productStyle")?.value,message:document.getElementById("personalMessage")?.value,instructions:document.getElementById("productInstructions")?.value,referenceUploaded:!!document.getElementById("productReference")?.files.length,photos:uploadedNames.length,photoNames:uploadedNames}});
   });
 
   const trackingForm=document.getElementById("trackingForm");
-  if(trackingForm)trackingForm.addEventListener("submit",e=>{
+  if(trackingForm)trackingForm.addEventListener("submit",async e=>{
     e.preventDefault();
     const data=new FormData(trackingForm);
-    const orderId=(data.get("order")||"").trim();
-    const phone=(data.get("phone")||"").trim();
-    const saved=JSON.parse(localStorage.getItem("mm-orders")||"[]");
-    const order=saved.find(x=>x.id===orderId&&x.phone===phone);
+    const trackingId=String(data.get("trackingId")||"").trim().toUpperCase();
     const result=document.getElementById("trackingResult");
-    if(!order){
-      result.innerHTML=`<div class="empty-state"><h3 style="font-family:'Cormorant Garamond';font-size:30px;color:var(--green)">No matching order found</h3><p>Check the order ID and phone number used at checkout.</p></div>`;
+    if(!/^MMTRK[A-Z0-9]{6,24}$/.test(trackingId)){
+      result.innerHTML=`<div class="empty-state"><p>Please enter a valid tracking ID.</p></div>`;
       return;
     }
-    const statuses=["Order Placed","Customization in Progress","Awaiting Customer Approval","Printing & Production","Dispatched","Out for Delivery","Delivered"];
-    result.innerHTML=`<h3 style="font-family:'Cormorant Garamond';font-size:32px;color:var(--green)">Order ${order.id}</h3><div class="timeline">${statuses.map((x,i)=>`<div class="timeline-step ${i<=order.statusIndex?"done":""}"><i>${i<=order.statusIndex?"✓":i+1}</i><span>${x}</span></div>`).join("")}</div>`;
+    if(trackingId===demoOrder.tracking_id){
+      result.innerHTML=renderOrderTimeline(demoOrder);
+      return;
+    }
+    const me=await fetch("/api/auth/me").then(response=>response.ok?response.json():null).catch(()=>null);
+    if(!me||me.role!=="CUSTOMER"){
+      result.innerHTML=`<div class="phone-verify-prompt"><p>Sign in to verify your registered mobile number and view private tracking details.</p><a class="btn" href="/login">Customer Login</a></div>`;
+      return;
+    }
+    result.innerHTML=`<div class="phone-verify-prompt"><h3>Verify your mobile number</h3><p>We’ll send an OTP to your registered number before showing order information.</p>${phoneVerificationForm()}</div>`;
+    bindPhoneVerification(result,async()=>{
+      const response=await fetch(`/api/orders/track/${encodeURIComponent(trackingId)}`);
+      const order=await response.json();
+      if(!response.ok){
+        result.insertAdjacentHTML("beforeend",`<p class="form-error">${escapeHTML(order.error||"Unable to find that order")}</p>`);
+        return;
+      }
+      result.innerHTML=renderOrderTimeline(order);
+    });
   });
 
   const checkoutForm=document.getElementById("checkoutForm");
@@ -623,22 +716,21 @@ function bindRouteEvents() {
     const response=await fetch("/api/orders",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:data.get("name"),phone:data.get("phone"),email:data.get("email"),address:data.get("address"),city:data.get("city"),state:data.get("state"),pin:data.get("pin"),payment:data.get("payment"),items:payloadItems})});
     const result=await response.json();
     if(!response.ok)return toast(result.error||"Unable to place order");
-    const order={id:result.id,name:data.get("name"),phone:data.get("phone"),email:data.get("email"),address:data.get("address"),city:data.get("city"),state:data.get("state"),pin:data.get("pin"),payment:data.get("payment"),items:cart,statusIndex:0,createdAt:new Date().toISOString()};
+    const order={id:result.id,tracking_id:result.trackingId,estimated_delivery:result.estimatedDelivery,name:data.get("name"),phone:data.get("phone"),email:data.get("email"),address:data.get("address"),city:data.get("city"),state:data.get("state"),pin:data.get("pin"),payment:data.get("payment"),items:cart,statusIndex:0,createdAt:new Date().toISOString()};
     const orders=JSON.parse(localStorage.getItem("mm-orders")||"[]");
     orders.push(order);
     localStorage.setItem("mm-orders",JSON.stringify(orders));
     cart=[];
     localStorage.setItem("mm-cart","[]");
     updateCartCount();
-    document.getElementById("app").innerHTML=`<section class="page-head"><div class="eyebrow">Order confirmed</div><h1>Thank You, ${order.name}</h1></section><section class="section" style="max-width:760px;text-align:center"><div class="custom-panel"><h2 style="font-family:'Cormorant Garamond';font-size:38px;color:var(--green)">Your Order Is Placed</h2><p>Order ID</p><strong style="font-size:24px">${order.id}</strong><p style="margin-top:24px">Your customized designs require customer approval before production.</p><a class="btn" href="#tracking" style="margin-top:16px">Track This Order</a></div></section>`;
+    document.getElementById("app").innerHTML=`<section class="page-head"><div class="eyebrow">Order confirmed</div><h1>Thank You, ${escapeHTML(order.name)}</h1></section><section class="section" style="max-width:760px;text-align:center"><div class="custom-panel"><h2 style="font-family:'Cormorant Garamond';font-size:38px;color:var(--green)">Your Order Is Placed</h2><p>Order ID</p><strong style="font-size:24px">${escapeHTML(order.id)}</strong><p>Tracking ID: <strong>${escapeHTML(order.tracking_id)}</strong></p><p style="margin-top:24px">Your customized designs require customer approval before production.</p><a class="btn" href="#tracking" style="margin-top:16px">Track This Order</a></div></section>`;
   });
 
-  document.querySelectorAll("[data-account-tab]").forEach(btn=>btn.addEventListener("click",()=>{
+  document.querySelectorAll("[data-account-tab]").forEach(btn=>btn.addEventListener("click",async()=>{
     const tab=btn.dataset.accountTab;
     const content=document.getElementById("accountContent");
     if(tab==="Orders"){
-      const orders=JSON.parse(localStorage.getItem("mm-orders")||"[]");
-      content.innerHTML=orders.length?`<h2 style="font-family:'Cormorant Garamond';font-size:36px;color:var(--green)">Order History</h2>${orders.map(o=>`<div class="summary-row"><span>${o.id}</span><a class="text-link" href="#tracking">Track</a></div>`).join("")}`:`<h2 style="font-family:'Cormorant Garamond';font-size:36px;color:var(--green)">Order History</h2><p>No orders yet.</p>`;
+      await loadMyOrdersTab(content);
     }else if(tab==="Wishlist"){
       content.innerHTML=`<h2 style="font-family:'Cormorant Garamond';font-size:36px;color:var(--green)">Wishlist</h2><p>Saved items are available after account authentication is configured.</p>`;
     }else{
